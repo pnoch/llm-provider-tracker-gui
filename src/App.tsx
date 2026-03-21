@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import "./App.css";
 
@@ -11,6 +11,7 @@ interface RateWindow {
 
 interface ProviderUsage {
   name: string;
+  cli_name: string;
   model: string;
   account: string | null;
   primary_usage: RateWindow | null;
@@ -35,6 +36,20 @@ interface UsageResponse {
   fetched_at: string;
 }
 
+interface ProviderInfo {
+  name: string;
+  cli_name: string;
+  icon: string;
+}
+
+interface AppSettings {
+  refresh_interval_seconds: number;
+  enabled_providers: string[];
+  auto_refresh: boolean;
+}
+
+type Tab = "usage" | "costs" | "settings";
+
 const PROVIDER_ICONS: Record<string, string> = {
   Codex: "☄️",
   Claude: "🧠",
@@ -48,29 +63,81 @@ const PROVIDER_ICONS: Record<string, string> = {
 function App() {
   const [usage, setUsage] = useState<UsageResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedProvider, setSelectedProvider] = useState<ProviderUsage | null>(null);
   const [lastRefresh, setLastRefresh] = useState<Date | null>(null);
   const [loggingIn, setLoggingIn] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<Tab>("usage");
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [allProviders, setAllProviders] = useState<ProviderInfo[]>([]);
+  const refreshIntervalRef = useRef<number | null>(null);
 
-  const loadUsage = useCallback(async () => {
-    setLoading(true);
+  const loadUsage = useCallback(async (isManual = false) => {
+    if (isManual) {
+      setIsRefreshing(true);
+    } else {
+      setLoading(true);
+    }
     setError(null);
     try {
       const result = await invoke<UsageResponse>("get_usage");
       setUsage(result);
       setLastRefresh(new Date());
-      setSelectedProvider(null);
+      if (selectedProvider) {
+        const updated = result.providers.find(p => p.cli_name === selectedProvider.cli_name);
+        if (updated) setSelectedProvider(updated);
+      }
     } catch (err) {
       setError(getFriendlyError(String(err)));
     } finally {
       setLoading(false);
+      setIsRefreshing(false);
+    }
+  }, [selectedProvider]);
+
+  const loadSettings = useCallback(async () => {
+    try {
+      const s = await invoke<AppSettings>("get_settings");
+      setSettings(s);
+    } catch (err) {
+      console.error("Failed to load settings:", err);
+      setSettings({
+        refresh_interval_seconds: 60,
+        enabled_providers: ["codex", "claude", "gemini"],
+        auto_refresh: true,
+      });
+    }
+  }, []);
+
+  const loadAllProviders = useCallback(async () => {
+    try {
+      const providers = await invoke<ProviderInfo[]>("get_all_providers");
+      setAllProviders(providers);
+    } catch (err) {
+      console.error("Failed to load providers:", err);
     }
   }, []);
 
   useEffect(() => {
     loadUsage();
-  }, [loadUsage]);
+    loadSettings();
+    loadAllProviders();
+  }, [loadUsage, loadSettings, loadAllProviders]);
+
+  useEffect(() => {
+    if (settings?.auto_refresh && settings?.refresh_interval_seconds > 0) {
+      refreshIntervalRef.current = window.setInterval(() => {
+        loadUsage(false);
+      }, settings.refresh_interval_seconds * 1000);
+    }
+
+    return () => {
+      if (refreshIntervalRef.current) {
+        clearInterval(refreshIntervalRef.current);
+      }
+    };
+  }, [settings?.auto_refresh, settings?.refresh_interval_seconds, loadUsage]);
 
   async function handleLogin(provider: string) {
     setLoggingIn(provider);
@@ -81,6 +148,30 @@ function App() {
     } finally {
       setLoggingIn(null);
     }
+  }
+
+  async function saveSettings(newSettings: AppSettings) {
+    try {
+      await invoke("save_settings", { settings: newSettings });
+      setSettings(newSettings);
+    } catch (err) {
+      console.error("Failed to save settings:", err);
+    }
+  }
+
+  function toggleProvider(providerCliName: string) {
+    if (!settings) return;
+    
+    const current = [...settings.enabled_providers];
+    const idx = current.indexOf(providerCliName);
+    
+    if (idx >= 0) {
+      current.splice(idx, 1);
+    } else {
+      current.push(providerCliName);
+    }
+    
+    saveSettings({ ...settings, enabled_providers: current });
   }
 
   function getFriendlyError(err: string): string {
@@ -133,7 +224,22 @@ function App() {
     return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   }
 
+  function formatCurrency(amount: number): string {
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: "USD",
+      minimumFractionDigits: 4,
+      maximumFractionDigits: 4,
+    }).format(amount);
+  }
+
+  function getCostForProvider(providerCliName: string): CostBreakdown | undefined {
+    return usage?.costs.find(c => c.provider === providerCliName);
+  }
+
   if (selectedProvider) {
+    const cost = getCostForProvider(selectedProvider.cli_name);
+    
     return (
       <div className="app">
         <header className="header">
@@ -143,8 +249,8 @@ function App() {
             </button>
           </div>
           <div className="header-actions">
-            <button onClick={loadUsage} disabled={loading} className="refresh-btn">
-              {loading ? "⟳" : "↻"} Refresh
+            <button onClick={() => loadUsage(true)} disabled={isRefreshing} className="refresh-btn">
+              {isRefreshing ? "⟳" : "↻"} Refresh
             </button>
           </div>
         </header>
@@ -190,10 +296,10 @@ function App() {
                 <p>{selectedProvider.status_message || "Please login to view usage data."}</p>
                 <button 
                   className="login-btn"
-                  onClick={() => handleLogin(selectedProvider.name.toLowerCase())}
-                  disabled={loggingIn === selectedProvider.name.toLowerCase()}
+                  onClick={() => handleLogin(selectedProvider.cli_name)}
+                  disabled={loggingIn === selectedProvider.cli_name}
                 >
-                  {loggingIn === selectedProvider.name.toLowerCase() ? "Opening..." : `Login to ${selectedProvider.name}`}
+                  {loggingIn === selectedProvider.cli_name ? "Opening..." : `Login to ${selectedProvider.name}`}
                 </button>
               </div>
             )}
@@ -254,6 +360,13 @@ function App() {
               </div>
             )}
 
+            {cost && cost.cost_usd > 0 && (
+              <div className="usage-card">
+                <h3>Cost Estimate</h3>
+                <p className="cost-display">{formatCurrency(cost.cost_usd)}</p>
+              </div>
+            )}
+
             {selectedProvider.status === "error" && !selectedProvider.needs_auth && (
               <div className="error-card">
                 <h4>⚠️ Error</h4>
@@ -282,16 +395,29 @@ function App() {
       <header className="header">
         <div className="header-title">
           <h1>LLM Provider Tracker</h1>
-          {lastRefresh && (
-            <span className="fetch-time">Last updated: {formatTime(lastRefresh)}</span>
-          )}
+          <span className="fetch-time">
+            {lastRefresh ? `Updated: ${formatTime(lastRefresh)}` : ""}
+            {isRefreshing && " (refreshing...)"}
+          </span>
         </div>
         <div className="header-actions">
-          <button onClick={loadUsage} disabled={loading} className="refresh-btn">
-            {loading ? "⟳" : "↻"} {loading ? "Loading..." : "Refresh"}
+          <button onClick={() => loadUsage(true)} disabled={isRefreshing} className="refresh-btn">
+            {isRefreshing ? "⟳" : "↻"} {isRefreshing ? "Loading..." : "Refresh"}
           </button>
         </div>
       </header>
+
+      <nav className="tabs">
+        <button className={activeTab === "usage" ? "active" : ""} onClick={() => setActiveTab("usage")}>
+          Usage
+        </button>
+        <button className={activeTab === "costs" ? "active" : ""} onClick={() => setActiveTab("costs")}>
+          Costs
+        </button>
+        <button className={activeTab === "settings" ? "active" : ""} onClick={() => setActiveTab("settings")}>
+          Settings
+        </button>
+      </nav>
 
       <main className="content">
         {loading && !usage && (
@@ -305,13 +431,13 @@ function App() {
           <div className="error-card">
             <h4>⚠️ Error</h4>
             <p>{error}</p>
-            <button onClick={loadUsage} className="retry-btn">
+            <button onClick={() => loadUsage(true)} className="retry-btn">
               Try Again
             </button>
           </div>
         )}
 
-        {!loading && !error && usage && (
+        {activeTab === "usage" && !loading && !error && usage && (
           <>
             <div className="stats-row">
               <div className="stat-card">
@@ -330,25 +456,27 @@ function App() {
                 </span>
                 <span className="stat-label">Need Login</span>
               </div>
-              <div className="stat-card error">
+              <div className="stat-card">
                 <span className="stat-value">
-                  {usage.providers.filter(p => p.status === "error" && !p.needs_auth).length}
+                  {formatCurrency(usage.total_cost_usd)}
                 </span>
-                <span className="stat-label">Errors</span>
+                <span className="stat-label">Total Cost</span>
               </div>
             </div>
 
             {usage.providers.length === 0 ? (
               <div className="empty-state">
-                <p>No providers configured. Add a provider to get started.</p>
+                <p>No providers enabled. Go to Settings to enable providers.</p>
               </div>
             ) : (
               <div className="providers-list">
                 <h2>Your Providers</h2>
                 <div className="provider-cards">
-                  {usage.providers.map((provider) => (
+                  {usage.providers.map((provider) => {
+                    const cost = getCostForProvider(provider.cli_name);
+                    return (
                       <div
-                        key={provider.name}
+                        key={provider.cli_name}
                         className={`provider-card ${provider.needs_auth ? 'needs-auth' : ''}`}
                         onClick={() => setSelectedProvider(provider)}
                       >
@@ -391,17 +519,118 @@ function App() {
                           </div>
                         )}
 
+                        {cost && cost.cost_usd > 0 && (
+                          <div className="provider-cost">
+                            <span className="cost-label">Cost:</span>
+                            <span className="cost-value">{formatCurrency(cost.cost_usd)}</span>
+                          </div>
+                        )}
+
                         {provider.status === "error" && !provider.needs_auth && (
                           <p className="error-text">
                             {provider.status_message || "Failed to load"}
                           </p>
                         )}
                       </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
           </>
+        )}
+
+        {activeTab === "costs" && !loading && usage && (
+          <div className="costs-view">
+            <div className="total-cost-card">
+              <h2>Total Estimated Cost</h2>
+              <p className="total-cost-value">{formatCurrency(usage.total_cost_usd)}</p>
+              <p className="total-cost-note">Based on local JSONL file analysis</p>
+            </div>
+
+            <div className="costs-breakdown">
+              <h3>Cost by Provider</h3>
+              {usage.costs.length === 0 ? (
+                <p className="no-costs">No cost data available. Cost tracking requires local JSONL files.</p>
+              ) : (
+                <div className="cost-list">
+                  {usage.costs.map((cost) => (
+                    <div key={cost.provider} className="cost-item">
+                      <span className="cost-provider">{cost.provider}</span>
+                      <span className="cost-amount">{formatCurrency(cost.cost_usd)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {activeTab === "settings" && settings && (
+          <div className="settings-view">
+            <div className="settings-section">
+              <h3>Auto Refresh</h3>
+              <div className="setting-row">
+                <label className="toggle-label">
+                  <input
+                    type="checkbox"
+                    checked={settings.auto_refresh}
+                    onChange={(e) => saveSettings({ ...settings, auto_refresh: e.target.checked })}
+                  />
+                  <span>Enable auto-refresh</span>
+                </label>
+              </div>
+              {settings.auto_refresh && (
+                <div className="setting-row">
+                  <label>Refresh interval:</label>
+                  <select
+                    value={settings.refresh_interval_seconds}
+                    onChange={(e) => saveSettings({ ...settings, refresh_interval_seconds: parseInt(e.target.value) })}
+                  >
+                    <option value="30">30 seconds</option>
+                    <option value="60">1 minute</option>
+                    <option value="300">5 minutes</option>
+                    <option value="600">10 minutes</option>
+                  </select>
+                </div>
+              )}
+            </div>
+
+            <div className="settings-section">
+              <h3>Enabled Providers</h3>
+              <p className="setting-description">Select which providers to monitor</p>
+              <div className="provider-toggles">
+                {allProviders.map((provider) => (
+                  <label key={provider.cli_name} className="provider-toggle">
+                    <input
+                      type="checkbox"
+                      checked={settings.enabled_providers.includes(provider.cli_name)}
+                      onChange={() => toggleProvider(provider.cli_name)}
+                    />
+                    <span className="toggle-icon">{provider.icon}</span>
+                    <span className="toggle-name">{provider.name}</span>
+                  </label>
+                ))}
+              </div>
+              <button
+                className="select-all-btn"
+                onClick={() => saveSettings({
+                  ...settings,
+                  enabled_providers: allProviders.map(p => p.cli_name)
+                })}
+              >
+                Select All
+              </button>
+            </div>
+
+            <div className="settings-section">
+              <h3>About</h3>
+              <p className="about-text">
+                LLM Provider Tracker v0.1.0<br/>
+                Built with Tauri + React
+              </p>
+            </div>
+          </div>
         )}
       </main>
 

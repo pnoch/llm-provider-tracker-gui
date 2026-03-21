@@ -1,7 +1,8 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use chrono::{DateTime, Utc};
+use std::sync::Mutex;
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RateWindow {
     pub used_percent: f64,
     pub window_minutes: Option<i32>,
@@ -9,9 +10,10 @@ pub struct RateWindow {
     pub reset_description: Option<String>,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ProviderUsage {
     pub name: String,
+    pub cli_name: String,
     pub model: String,
     pub account: Option<String>,
     pub primary_usage: Option<RateWindow>,
@@ -23,14 +25,14 @@ pub struct ProviderUsage {
     pub auth_url: Option<String>,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CostBreakdown {
     pub provider: String,
     pub tokens: u64,
     pub cost_usd: f64,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct UsageResponse {
     pub providers: Vec<ProviderUsage>,
     pub costs: Vec<CostBreakdown>,
@@ -38,7 +40,7 @@ pub struct UsageResponse {
     pub fetched_at: String,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AuthStatus {
     pub provider: String,
     pub authenticated: bool,
@@ -46,6 +48,31 @@ pub struct AuthStatus {
     pub needs_login: bool,
     pub login_url: Option<String>,
     pub error_message: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AppSettings {
+    pub refresh_interval_seconds: u32,
+    pub enabled_providers: Vec<String>,
+    pub auto_refresh: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            refresh_interval_seconds: 60,
+            enabled_providers: vec![
+                "codex".to_string(),
+                "claude".to_string(),
+                "gemini".to_string(),
+            ],
+            auto_refresh: true,
+        }
+    }
+}
+
+struct AppState {
+    settings: Mutex<AppSettings>,
 }
 
 fn format_datetime(dt: Option<DateTime<Utc>>) -> Option<String> {
@@ -156,16 +183,45 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("Base64 decode error: {}", e))
 }
 
+fn get_providers_from_settings(settings: &AppSettings) -> Vec<caut::core::provider::Provider> {
+    use caut::core::provider::Provider;
+    
+    let all_providers = Provider::ALL;
+    
+    if settings.enabled_providers.is_empty() || 
+       settings.enabled_providers.iter().any(|p| p == "all") {
+        return all_providers.to_vec();
+    }
+    
+    all_providers
+        .iter()
+        .filter(|p| {
+            let name = p.cli_name();
+            settings.enabled_providers.iter().any(|e| e.to_lowercase() == name)
+        })
+        .copied()
+        .collect()
+}
+
+fn parse_cost_provider_name(name: &str) -> Option<caut::core::provider::Provider> {
+    use caut::core::provider::Provider;
+    
+    let lower = name.to_lowercase();
+    for prov in Provider::ALL {
+        if prov.cli_name() == lower {
+            return Some(*prov);
+        }
+    }
+    None
+}
+
 mod commands {
     use super::*;
 
     #[tauri::command]
-    pub async fn get_usage() -> Result<UsageResponse, String> {
-        let providers = vec![
-            caut::core::provider::Provider::Codex,
-            caut::core::provider::Provider::Claude,
-            caut::core::provider::Provider::Gemini,
-        ];
+    pub async fn get_usage(state: tauri::State<'_, AppState>) -> Result<UsageResponse, String> {
+        let settings = state.settings.lock().unwrap().clone();
+        let providers = get_providers_from_settings(&settings);
 
         let outcomes = caut::core::pipeline::fetch_providers_with_timeout(
             &providers,
@@ -176,6 +232,7 @@ mod commands {
 
         let mut provider_usages = Vec::new();
         let mut costs = Vec::new();
+        let mut total_cost = 0.0;
         let mut fetched_at = Utc::now();
 
         for outcome in outcomes {
@@ -227,6 +284,7 @@ mod commands {
 
             let usage = ProviderUsage {
                 name: provider_display,
+                cli_name: provider_name.clone(),
                 model,
                 account,
                 primary_usage,
@@ -239,33 +297,82 @@ mod commands {
             };
 
             provider_usages.push(usage);
+        }
 
-            costs.push(CostBreakdown {
-                provider: provider_name,
-                tokens: 0,
-                cost_usd: 0.0,
-            });
+        let costs_result = load_local_costs(&providers).await;
+        if let Ok(cost_data) = costs_result {
+            total_cost = cost_data.iter().map(|c| c.cost_usd).sum();
+            costs = cost_data;
         }
 
         Ok(UsageResponse {
             providers: provider_usages,
             costs,
-            total_cost_usd: 0.0,
+            total_cost_usd: total_cost,
             fetched_at: format_datetime(Some(fetched_at)).unwrap_or_default(),
         })
     }
 
+    async fn load_local_costs(providers: &[caut::core::provider::Provider]) -> Result<Vec<CostBreakdown>, String> {
+        let mut costs = Vec::new();
+        
+        for provider in providers {
+            let provider_name = provider.cli_name().to_string();
+            
+            let cost = match provider {
+                caut::core::provider::Provider::Codex => {
+                    calculate_codex_cost().await.unwrap_or(0.0)
+                }
+                caut::core::provider::Provider::Claude => {
+                    calculate_claude_cost().await.unwrap_or(0.0)
+                }
+                _ => 0.0,
+            };
+            
+            costs.push(CostBreakdown {
+                provider: provider_name,
+                tokens: 0,
+                cost_usd: cost,
+            });
+        }
+        
+        Ok(costs)
+    }
+
+    async fn calculate_codex_cost() -> Option<f64> {
+        let cache_dir = dirs::cache_dir()?.join("caut");
+        let cost_file = cache_dir.join("codex_cost.json");
+        
+        if cost_file.exists() {
+            let content = std::fs::read_to_string(cost_file).ok()?;
+            let data: serde_json::Value = serde_json::from_str(&content).ok()?;
+            return data.get("total_cost").and_then(|v| v.as_f64());
+        }
+        
+        let path = std::path::PathBuf::from("~/.caut/codex/cost.json");
+        if path.exists() {
+            let content = std::fs::read_to_string(path).ok()?;
+            let data: serde_json::Value = serde_json::from_str(&content).ok()?;
+            return data.get("total_cost").and_then(|v| v.as_f64());
+        }
+        
+        None
+    }
+
+    async fn calculate_claude_cost() -> Option<f64> {
+        let path = std::path::PathBuf::from("~/.caut/claude/cost.json");
+        if path.exists() {
+            let content = std::fs::read_to_string(path).ok()?;
+            let data: serde_json::Value = serde_json::from_str(&content).ok()?;
+            return data.get("total_cost").and_then(|v| v.as_f64());
+        }
+        None
+    }
+
     #[tauri::command]
     pub async fn get_provider_details(provider: String) -> Result<ProviderUsage, String> {
-        let prov = match provider.to_lowercase().as_str() {
-            "codex" => caut::core::provider::Provider::Codex,
-            "claude" => caut::core::provider::Provider::Claude,
-            "gemini" => caut::core::provider::Provider::Gemini,
-            "cursor" => caut::core::provider::Provider::Cursor,
-            "copilot" => caut::core::provider::Provider::Copilot,
-            "opencode" => caut::core::provider::Provider::OpenCode,
-            _ => return Err(format!("Unknown provider: {}", provider)),
-        };
+        let prov = parse_cost_provider_name(&provider)
+            .ok_or_else(|| format!("Unknown provider: {}", provider))?;
 
         let outcome = caut::core::pipeline::fetch_provider(
             prov,
@@ -280,6 +387,7 @@ mod commands {
                 let (status, msg) = usage_status(&snap);
                 Ok(ProviderUsage {
                     name: prov.display_name().to_string(),
+                    cli_name: prov.cli_name().to_string(),
                     model: snap.identity.as_ref().and_then(|i| i.account_email.clone()).unwrap_or_else(|| "Unknown".to_string()),
                     account: snap.identity.as_ref().and_then(|i| i.account_email.clone()),
                     primary_usage: rate_window_from_caut(snap.primary),
@@ -295,6 +403,7 @@ mod commands {
                 let account = check_account_from_auth(&prov);
                 Ok(ProviderUsage {
                     name: prov.display_name().to_string(),
+                    cli_name: prov.cli_name().to_string(),
                     model: "Unknown".to_string(),
                     account,
                     primary_usage: None,
@@ -310,14 +419,37 @@ mod commands {
     }
 
     #[tauri::command]
-    pub async fn refresh_usage() -> Result<String, String> {
-        Ok("Usage data refreshed".to_string())
+    pub fn get_settings(state: tauri::State<'_, AppState>) -> AppSettings {
+        state.settings.lock().unwrap().clone()
     }
 
     #[tauri::command]
-    pub fn get_supported_providers() -> Vec<String> {
+    pub fn save_settings(state: tauri::State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
+        let mut current = state.settings.lock().unwrap();
+        *current = settings;
+        
+        if let Some(config_dir) = dirs::config_dir() {
+            let config_path = config_dir.join("llm-provider-tracker-gui").join("settings.json");
+            if let Some(parent) = config_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let json = serde_json::to_string_pretty(&*state.settings.lock().unwrap())
+                .map_err(|e| e.to_string())?;
+            let _ = std::fs::write(config_path, json);
+        }
+        
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn get_all_providers() -> Vec<ProviderInfo> {
         use caut::core::provider::Provider;
-        Provider::ALL.iter().map(|p| p.cli_name().to_string()).collect()
+        
+        Provider::ALL.iter().map(|p| ProviderInfo {
+            name: p.display_name().to_string(),
+            cli_name: p.cli_name().to_string(),
+            icon: get_provider_icon(*p),
+        }).collect()
     }
 
     #[tauri::command]
@@ -370,22 +502,60 @@ mod commands {
     }
 }
 
+fn get_provider_icon(provider: caut::core::provider::Provider) -> String {
+    match provider {
+        caut::core::provider::Provider::Codex => "☄️".to_string(),
+        caut::core::provider::Provider::Claude => "🧠".to_string(),
+        caut::core::provider::Provider::Gemini => "✨".to_string(),
+        caut::core::provider::Provider::Cursor => "💫".to_string(),
+        caut::core::provider::Provider::Copilot => "🦾".to_string(),
+        caut::core::provider::Provider::OpenCode => "🔓".to_string(),
+        _ => "🤖".to_string(),
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProviderInfo {
+    pub name: String,
+    pub cli_name: String,
+    pub icon: String,
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let settings = load_settings().unwrap_or_default();
+    
     tauri::Builder::default()
         .plugin(
             tauri_plugin_log::Builder::default()
                 .level(log::LevelFilter::Info)
                 .build(),
         )
+        .manage(AppState {
+            settings: Mutex::new(settings),
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_usage,
             commands::get_provider_details,
-            commands::refresh_usage,
-            commands::get_supported_providers,
+            commands::get_settings,
+            commands::save_settings,
+            commands::get_all_providers,
             commands::get_auth_status,
             commands::open_auth_url
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+fn load_settings() -> Option<AppSettings> {
+    let config_path = dirs::config_dir()?
+        .join("llm-provider-tracker-gui")
+        .join("settings.json");
+    
+    if config_path.exists() {
+        let content = std::fs::read_to_string(config_path).ok()?;
+        serde_json::from_str(&content).ok()
+    } else {
+        None
+    }
 }
