@@ -18,6 +18,8 @@ interface ProviderUsage {
   status: string;
   status_message: string | null;
   updated_at: string;
+  needs_auth: boolean;
+  auth_url: string | null;
 }
 
 interface CostBreakdown {
@@ -49,6 +51,7 @@ function App() {
   const [error, setError] = useState<string | null>(null);
   const [selectedProvider, setSelectedProvider] = useState<ProviderUsage | null>(null);
   const [lastRefresh, setLastRefresh] = useState<Date | null>(null);
+  const [loggingIn, setLoggingIn] = useState<string | null>(null);
 
   const loadUsage = useCallback(async () => {
     setLoading(true);
@@ -68,6 +71,17 @@ function App() {
   useEffect(() => {
     loadUsage();
   }, [loadUsage]);
+
+  async function handleLogin(provider: string) {
+    setLoggingIn(provider);
+    try {
+      await invoke("open_auth_url", { provider });
+    } catch (err) {
+      console.error("Login error:", err);
+    } finally {
+      setLoggingIn(null);
+    }
+  }
 
   function getFriendlyError(err: string): string {
     if (err.includes("network") || err.includes("Connection")) {
@@ -169,6 +183,21 @@ function App() {
               </div>
             </div>
 
+            {selectedProvider.needs_auth && (
+              <div className="auth-required-card">
+                <div className="auth-icon">🔐</div>
+                <h3>Authentication Required</h3>
+                <p>{selectedProvider.status_message || "Please login to view usage data."}</p>
+                <button 
+                  className="login-btn"
+                  onClick={() => handleLogin(selectedProvider.name.toLowerCase())}
+                  disabled={loggingIn === selectedProvider.name.toLowerCase()}
+                >
+                  {loggingIn === selectedProvider.name.toLowerCase() ? "Opening..." : `Login to ${selectedProvider.name}`}
+                </button>
+              </div>
+            )}
+
             {selectedProvider.primary_usage && (
               <div className="usage-card">
                 <div className="usage-card-header">
@@ -225,14 +254,14 @@ function App() {
               </div>
             )}
 
-            {selectedProvider.status === "error" && (
+            {selectedProvider.status === "error" && !selectedProvider.needs_auth && (
               <div className="error-card">
                 <h4>⚠️ Error</h4>
                 <p>{selectedProvider.status_message || "Failed to fetch usage data"}</p>
               </div>
             )}
 
-            {selectedProvider.status_message && selectedProvider.status !== "error" && (
+            {selectedProvider.status_message && !selectedProvider.needs_auth && selectedProvider.status !== "error" && (
               <div className="info-card">
                 <h4>ℹ️ Notice</h4>
                 <p>{selectedProvider.status_message}</p>
@@ -291,19 +320,19 @@ function App() {
               </div>
               <div className="stat-card success">
                 <span className="stat-value">
-                  {usage.providers.filter(p => p.status === "healthy").length}
+                  {usage.providers.filter(p => p.status === "healthy" && !p.needs_auth).length}
                 </span>
-                <span className="stat-label">Healthy</span>
+                <span className="stat-label">Active</span>
               </div>
               <div className="stat-card warning">
                 <span className="stat-value">
-                  {usage.providers.filter(p => p.status === "warning" || p.status === "critical").length}
+                  {usage.providers.filter(p => p.needs_auth).length}
                 </span>
-                <span className="stat-label">Warnings</span>
+                <span className="stat-label">Need Login</span>
               </div>
               <div className="stat-card error">
                 <span className="stat-value">
-                  {usage.providers.filter(p => p.status === "error").length}
+                  {usage.providers.filter(p => p.status === "error" && !p.needs_auth).length}
                 </span>
                 <span className="stat-label">Errors</span>
               </div>
@@ -318,49 +347,56 @@ function App() {
                 <h2>Your Providers</h2>
                 <div className="provider-cards">
                   {usage.providers.map((provider) => (
-                    <div
-                      key={provider.name}
-                      className="provider-card"
-                      onClick={() => setSelectedProvider(provider)}
-                    >
-                      <div className="provider-card-main">
-                        <span className="provider-icon">{getProviderIcon(provider.name)}</span>
-                        <div className="provider-info">
-                          <h3>{provider.name}</h3>
-                          {provider.account && (
-                            <p className="provider-account">{provider.account}</p>
-                          )}
-                        </div>
-                        <span
-                          className="status-indicator"
-                          style={{ backgroundColor: getStatusColor(provider.status) }}
-                          title={getStatusLabel(provider.status)}
-                        ></span>
-                      </div>
-
-                      {provider.primary_usage && (
-                        <div className="provider-usage">
-                          <div className="usage-bar-container">
-                            <div className="usage-bar-track">
-                              <div
-                                className="usage-bar-fill"
-                                style={getUsageBar(provider.primary_usage.used_percent)}
-                              ></div>
-                            </div>
-                            <span className="usage-percent">
-                              {provider.primary_usage.used_percent.toFixed(1)}%
-                            </span>
+                      <div
+                        key={provider.name}
+                        className={`provider-card ${provider.needs_auth ? 'needs-auth' : ''}`}
+                        onClick={() => setSelectedProvider(provider)}
+                      >
+                        <div className="provider-card-main">
+                          <span className="provider-icon">{getProviderIcon(provider.name)}</span>
+                          <div className="provider-info">
+                            <h3>{provider.name}</h3>
+                            {provider.account && (
+                              <p className="provider-account">{provider.account}</p>
+                            )}
                           </div>
-                          <span className="usage-label">Session</span>
+                          <span
+                            className="status-indicator"
+                            style={{ backgroundColor: provider.needs_auth ? "#f59e0b" : getStatusColor(provider.status) }}
+                            title={provider.needs_auth ? "Needs Login" : getStatusLabel(provider.status)}
+                          ></span>
                         </div>
-                      )}
 
-                      {provider.status === "error" && (
-                        <p className="error-text">
-                          {provider.status_message || "Failed to load"}
-                        </p>
-                      )}
-                    </div>
+                        {provider.primary_usage && (
+                          <div className="provider-usage">
+                            <div className="usage-bar-container">
+                              <div className="usage-bar-track">
+                                <div
+                                  className="usage-bar-fill"
+                                  style={getUsageBar(provider.primary_usage.used_percent)}
+                                ></div>
+                              </div>
+                              <span className="usage-percent">
+                                {provider.primary_usage.used_percent.toFixed(1)}%
+                              </span>
+                            </div>
+                            <span className="usage-label">Session</span>
+                          </div>
+                        )}
+
+                        {provider.needs_auth && (
+                          <div className="auth-hint">
+                            <span>🔐</span>
+                            <span>Click to login</span>
+                          </div>
+                        )}
+
+                        {provider.status === "error" && !provider.needs_auth && (
+                          <p className="error-text">
+                            {provider.status_message || "Failed to load"}
+                          </p>
+                        )}
+                      </div>
                   ))}
                 </div>
               </div>
